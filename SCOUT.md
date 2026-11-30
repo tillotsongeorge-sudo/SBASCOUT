@@ -71,18 +71,35 @@ describe it.
 | source_id | What | URL |
 |---|---|---|
 | `SBA_PPP_150K_PLUS` | SBA PPP FOIA, all loans of $150K and above (one CSV). The newest `public_150k_plus_YYMMDD.csv` is discovered from the dataset page. | https://data.sba.gov/dataset/ppp-foia |
-| `TX_FRANCHISE_9CIR_EFMM` | Texas only: Comptroller **Active Franchise Taxpayers** (full CSV export, about 3.5M rows). Downloaded only for `--state TX`. | https://data.texas.gov/dataset/Active-Franchise-Taxpayers/9cir-efmm |
+| `TX_FRANCHISE_9CIR_EFMM` | Texas only: Comptroller **Active Franchise Taxpayers** (full CSV export). Downloaded only for `--state TX`. The file used is the v3 export, kept only when its CSV record count equals `count(*)`. | https://data.texas.gov/dataset/Active-Franchise-Taxpayers/9cir-efmm |
 | `DOL_FORM_5500_<year>` / `DOL_FORM_5500_SF_<year>` | EBSA Form 5500 and 5500-SF "Latest" datasets, **national** (all sponsor states). Uses the two newest plan years listed on the DOL page. | https://www.dol.gov/agencies/ebsa/about-ebsa/our-activities/public-disclosure/foia/form-5500-datasets |
 
 Raw files are streamed to `data/raw/` while being SHA-256 hashed. They are kept on disk but are
 git-ignored because of their size. Every fetch appends to `data/download_log.csv` with the URL,
 final URL, UTC retrieval time, HTTP status, ETag, Last-Modified, bytes, SHA-256, and the action
-taken (`downloaded`, `cached`, or `failed`). That log, together with the URL and hash, makes the
-input reproducible. The matching SBA rows are also saved verbatim as UTF-8 in
-`states/<state>/data/extracts/sba_ppp_<state>_238220_150k_raw_rows.csv`.
+taken (`downloaded`, `cached`, `validated`, `rejected`, `paged`, or `failed`). That log, together
+with the URL and hash, makes the input reproducible. The matching SBA rows are also saved verbatim
+as UTF-8 in `states/<state>/data/extracts/sba_ppp_<state>_238220_150k_raw_rows.csv`.
 
 **Encoding:** each line is decoded as strict UTF-8 first, then cp1252, then latin-1. The counts
 from each step go into `data/source_manifest.json`. The SBA file decodes as **cp1252**.
+
+**Download integrity.** Each source is retried up to 7 times. A partial file is resumed when the
+server honors `Range`. SBA and DOL downloads are accepted only when the response has a positive
+`Content-Length` and the saved file matches it. The DOL HTML catalog often returns HTTP 403, so
+the two newest plan years are found by probing the zip URLs; a year counts only when both the
+5500 and 5500-SF zips exist. Both Texas bulk URLs answer `HEAD` with `Content-Length: 0` (the
+`rows.csv` URL is also deprecated, sunset 2026-12-22), so a zero length is never treated as a
+finished file. The v3 export is streamed with `GET`, then counted with a CSV reader, because
+quoted fields contain newlines and a physical-line count is wrong. The file is kept only when
+that record count equals `count(*)` on `9cir-efmm`. If it does not, the legacy export is tried,
+then the SODA resource is paged (`$order=taxpayer_number`, 50,000 rows, raw taxpayer number
+including trailing spaces as the cursor). A later run reuses the Texas file only when both
+`api_row_count` and `rowsUpdatedAt` are unchanged. The tracker and the ID registry are not
+written when the SBA file is under 100 MB or 500,000 rows, the Texas file is under 100 MB, the
+Texas scan is under 3 million rows, the scan does not equal `count(*)`, or either DOL zip is
+missing. A failed download is a row in `data/download_log.csv` only. It is not added to
+`unavailable_sources.csv`.
 
 ## 2. Pipeline stages
 
