@@ -20,6 +20,9 @@ import os
 import re
 import shutil
 import sys
+import time
+import urllib.error
+import urllib.parse
 import urllib.request
 import zipfile
 from collections import Counter, defaultdict
@@ -187,63 +190,169 @@ def sha256_file(path):
     return h.hexdigest()
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _encode_url(url):
+    """Percent-encode spaces in redirect targets. DOL's Location header contains a literal space."""
+    parts = urllib.parse.urlsplit(url)
+    path = urllib.parse.quote(parts.path, safe="/%")
+    return urllib.parse.urlunsplit((parts.scheme, parts.netloc, path, parts.query, parts.fragment))
+
+
 def head_info(url):
+    """HEAD, following redirects without switching to GET. A zero Content-Length is reported, not treated as a file."""
+    current = _encode_url(url)
+    opener = urllib.request.build_opener(_NoRedirect)
+    for _ in range(6):
+        req = urllib.request.Request(current, headers=UA, method="HEAD")
+        try:
+            with opener.open(req, timeout=60) as r:
+                return {"status": r.status, "etag": r.headers.get("ETag", ""),
+                        "last_modified": r.headers.get("Last-Modified", ""),
+                        "length": r.headers.get("Content-Length", ""), "final_url": current}
+        except urllib.error.HTTPError as e:
+            if e.code in (301, 302, 303, 307, 308) and e.headers.get("Location"):
+                current = _encode_url(urllib.parse.urljoin(current, e.headers["Location"]))
+                continue
+            return {"status": e.code, "error": str(e), "final_url": current,
+                    "etag": e.headers.get("ETag", ""), "last_modified": e.headers.get("Last-Modified", ""),
+                    "length": e.headers.get("Content-Length", "")}
+        except Exception as e:  # noqa: BLE001
+            return {"status": "error", "error": str(e), "final_url": current}
+    return {"status": "error", "error": "too many redirects", "final_url": current}
+
+
+def _content_length(headers, fallback=0):
     try:
-        req = urllib.request.Request(url, headers=UA, method="HEAD")
-        with urllib.request.urlopen(req, timeout=60) as r:
-            return {"status": r.status, "etag": r.headers.get("ETag", ""),
-                    "last_modified": r.headers.get("Last-Modified", ""),
-                    "length": r.headers.get("Content-Length", ""), "final_url": r.geturl()}
-    except Exception as e:  # noqa: BLE001
-        return {"status": "error", "error": str(e)}
+        return int(headers.get("Content-Length") or fallback or 0)
+    except (TypeError, ValueError):
+        return 0
 
 
-def download(source_id, url, dest, force=False):
-    """Stream url -> dest while hashing. Reuse the cached file when ETag/Last-Modified match."""
-    meta_path = dest + ".meta.json"
-    head = head_info(url)
-    row = {"run_id": RUN_ID, "source_id": source_id, "url": url,
-           "retrieved_at_utc": NOW.isoformat(timespec="seconds"), "raw_path": os.path.relpath(dest, ROOT)}
-    if os.path.exists(dest) and os.path.exists(meta_path) and not force:
-        meta = json.load(open(meta_path))
-        same = head.get("status") == 200 and (
-            (head.get("etag") and head["etag"] == meta.get("etag")) or
-            (head.get("last_modified") and head["last_modified"] == meta.get("last_modified")))
-        if same or head.get("status") != 200:
-            row.update({"final_url": meta.get("final_url", url), "http_status": head.get("status"),
-                        "etag": meta.get("etag"), "last_modified": meta.get("last_modified"),
-                        "bytes": meta["bytes"], "sha256": meta["sha256"],
-                        "action": "cached" if same else "cached_remote_unreachable",
-                        "note": f"originally retrieved {meta['retrieved_at_utc']}"})
-            append_csv(P["download_log"], LOG_FIELDS, [row])
-            log(f"{source_id}: using cached {os.path.basename(dest)} ({row['action']})")
-            return meta
-    log(f"{source_id}: downloading {url}")
-    h = hashlib.sha256()
-    n = 0
-    part = dest + ".part"
-    with http_get(url, timeout=300) as r, open(part, "wb") as f:
+def _stream_once(source_id, url, part, expected, require_length, min_bytes):
+    """Stream one GET. Resume with Range when the server returns 206 and a total length is known."""
+    existing = os.path.getsize(part) if os.path.exists(part) else 0
+    if expected and existing > expected:
+        os.remove(part)
+        existing = 0
+    if not expected and existing:
+        os.remove(part)
+        existing = 0
+    headers = dict(UA)
+    if existing and expected:
+        headers["Range"] = f"bytes={existing}-"
+    req = urllib.request.Request(url, headers=headers)
+    with urllib.request.urlopen(req, timeout=600) as r:
         status = r.status
         final_url = r.geturl()
-        etag = r.headers.get("ETag", "") or head.get("etag", "")
-        lm = r.headers.get("Last-Modified", "") or head.get("last_modified", "")
-        while True:
-            chunk = r.read(1 << 20)
-            if not chunk:
-                break
-            h.update(chunk)
-            f.write(chunk)
-            n += len(chunk)
-    os.replace(part, dest)
-    meta = {"source_id": source_id, "url": url, "final_url": final_url, "http_status": status,
-            "etag": etag, "last_modified": lm, "bytes": n, "sha256": h.hexdigest(),
-            "retrieved_at_utc": NOW.isoformat(timespec="seconds")}
-    json.dump(meta, open(meta_path, "w"), indent=1)
-    row.update({"final_url": final_url, "http_status": status, "etag": etag, "last_modified": lm,
-                "bytes": n, "sha256": meta["sha256"], "action": "downloaded", "note": ""})
+        etag = r.headers.get("ETag", "") or ""
+        lm = r.headers.get("Last-Modified", "") or ""
+        if status == 206 and existing:
+            mode = "ab"
+            total_m = re.search(r"/(\d+)\s*$", r.headers.get("Content-Range") or "")
+            total = int(total_m.group(1)) if total_m else expected
+            h = hashlib.sha256()
+            with open(part, "rb") as prev:
+                for chunk in iter(lambda: prev.read(1 << 20), b""):
+                    h.update(chunk)
+        else:
+            if existing:
+                log(f"{source_id}: range not honored; restarting download")
+            mode = "wb"
+            existing = 0
+            total = _content_length(r.headers, expected)
+            h = hashlib.sha256()
+        if require_length and total <= 0:
+            raise RuntimeError(f"Content-Length missing or zero ({r.headers.get('Content-Length')!r})")
+        n = existing
+        last_report = n
+        with open(part, mode) as f:
+            while True:
+                chunk = r.read(1 << 20)
+                if not chunk:
+                    break
+                h.update(chunk)
+                f.write(chunk)
+                n += len(chunk)
+                if n - last_report >= 50 * (1 << 20):
+                    log(f"{source_id}: {n:,} bytes")
+                    last_report = n
+    if require_length and n != total:
+        raise RuntimeError(f"short file: {n:,} bytes, expected {total:,}")
+    if n < min_bytes:
+        raise RuntimeError(f"file is {n:,} bytes, under the {min_bytes:,} byte minimum")
+    return {"final_url": final_url, "http_status": status, "etag": etag, "last_modified": lm,
+            "bytes": n, "sha256": h.hexdigest(), "part": part}
+
+
+def _log_download(source_id, url, **kw):
+    row = {"run_id": RUN_ID, "source_id": source_id, "url": url,
+           "retrieved_at_utc": NOW.isoformat(timespec="seconds"), "raw_path": kw.pop("raw_path", "")}
+    row.update(kw)
     append_csv(P["download_log"], LOG_FIELDS, [row])
-    log(f"{source_id}: {n:,} bytes sha256={meta['sha256'][:12]}")
-    return meta
+
+
+def download(source_id, url, dest, force=False, require_length=False, min_bytes=0):
+    """Stream url -> dest while hashing. Reuse the cached file when ETag or Last-Modified match.
+
+    Sources with require_length (SBA, DOL) are refused when Content-Length is missing or zero.
+    Transient failures are written to the download log only, up to 7 attempts, and resumed when
+    the server honors Range."""
+    meta_path = dest + ".meta.json"
+    head = head_info(url)
+    try:
+        expected = int(head.get("length") or 0)
+    except ValueError:
+        expected = 0
+    rel = os.path.relpath(dest, ROOT)
+    if os.path.exists(dest) and os.path.exists(meta_path) and not force:
+        meta = json.load(open(meta_path))
+        size_ok = os.path.getsize(dest) == meta.get("bytes") and meta.get("bytes", 0) >= max(min_bytes, 1)
+        remote_same = head.get("status") == 200 and (
+            (head.get("etag") and head["etag"] == meta.get("etag")) or
+            (head.get("last_modified") and head["last_modified"] == meta.get("last_modified")))
+        length_ok = (not require_length) or (expected > 0 and expected == meta.get("bytes"))
+        if size_ok and (remote_same and length_ok or head.get("status") != 200):
+            action = "cached" if remote_same and length_ok else "cached_remote_unreachable"
+            _log_download(source_id, url, raw_path=rel, final_url=meta.get("final_url", url),
+                          http_status=head.get("status"), etag=meta.get("etag"),
+                          last_modified=meta.get("last_modified"), bytes=meta["bytes"], sha256=meta["sha256"],
+                          action=action, note=f"originally retrieved {meta['retrieved_at_utc']}")
+            log(f"{source_id}: using cached {os.path.basename(dest)} ({action})")
+            return meta
+    if require_length and expected <= 0:
+        note = f"Content-Length missing or zero ({head.get('length')!r}); HEAD status {head.get('status')}"
+        _log_download(source_id, url, raw_path=rel, final_url=head.get("final_url", url),
+                      http_status=head.get("status"), action="failed", note=note)
+        raise RuntimeError(note)
+    log(f"{source_id}: downloading {url}")
+    part = dest + ".part"
+    last_err = None
+    for attempt in range(1, 8):
+        try:
+            got = _stream_once(source_id, url, part, expected, require_length, min_bytes)
+            os.replace(got.pop("part"), dest)
+            meta = {"source_id": source_id, "url": url, "retrieved_at_utc": NOW.isoformat(timespec="seconds"), **got}
+            json.dump(meta, open(meta_path, "w"), indent=1)
+            _log_download(source_id, url, raw_path=rel, final_url=meta["final_url"], http_status=meta["http_status"],
+                          etag=meta["etag"], last_modified=meta["last_modified"], bytes=meta["bytes"],
+                          sha256=meta["sha256"], action="downloaded", note="" if attempt == 1 else f"attempt {attempt}")
+            log(f"{source_id}: {meta['bytes']:,} bytes sha256={meta['sha256'][:12]}")
+            return meta
+        except Exception as e:  # noqa: BLE001
+            last_err = e
+            partial = os.path.getsize(part) if os.path.exists(part) else 0
+            _log_download(source_id, url, raw_path=rel, final_url=head.get("final_url", url),
+                          http_status=head.get("status"), bytes=partial, action="failed",
+                          note=f"attempt {attempt}/7: {e}")
+            log(f"{source_id}: attempt {attempt}/7 failed ({e})")
+            if attempt == 7:
+                break
+            time.sleep(min(2 ** attempt, 20))
+    raise last_err
 
 
 def discover_sba_url():
@@ -258,19 +367,198 @@ def discover_sba_url():
     return s["fallback_url"], "pattern not found on dataset page; using configured URL"
 
 
+def _dol_year_available(year):
+    for sid in ("DOL_FORM_5500", "DOL_FORM_5500_SF"):
+        url = CFG["sources"][sid]["url_template"].format(year=year)
+        info = head_info(url)
+        try:
+            length = int(info.get("length") or 0)
+        except ValueError:
+            length = 0
+        if info.get("status") != 200 or length <= 0:
+            log(f"DOL {year} {sid}: status {info.get('status')} length {info.get('length')}")
+            return False
+    return True
+
+
 def discover_dol_years():
+    """The two newest plan years that publish both Form 5500 and 5500-SF.
+
+    The DOL HTML catalog often returns 403, so a blocked page is not a year list. Zip URLs are
+    probed instead. A missing year is not an unavailable source."""
     s = CFG["sources"]["DOL_FORM_5500"]
+    years = []
     try:
-        page = http_get(s["dataset_page"]).read().decode("utf-8", "replace")
-        years = sorted({int(y) for y in re.findall(r"F_5500_(\d{4})_Latest\.zip", page)})
+        page = http_get(s["dataset_page"], timeout=40).read().decode("utf-8", "replace")
+        found = sorted({int(y) for y in re.findall(r"F_5500_(\d{4})_Latest\.zip", page)})
         sf_years = {int(y) for y in re.findall(r"F_5500_SF_(\d{4})_Latest\.zip", page)}
-        years = [y for y in years if y in sf_years]
-        if years:
-            return years[-2:]
-    except Exception:  # noqa: BLE001
-        pass
-    y = TODAY.year - 1
-    return [y - 1, y]
+        years = [y for y in found if y in sf_years]
+    except Exception as e:  # noqa: BLE001
+        log(f"DOL catalog page unreachable ({e}); probing zip URLs")
+    if not years:
+        found = []
+        for y in range(TODAY.year + 1, TODAY.year - 5, -1):
+            if _dol_year_available(y):
+                found.append(y)
+            if len(found) >= 2:
+                break
+        years = sorted(found)
+    return years[-2:]
+
+
+def count_csv_records(path):
+    """CSV record count, not physical lines. Quoted fields in the Texas export contain newlines."""
+    dec = LineDecoder()
+    with open(path, "rb") as fb:
+        rdr = csv.reader(decoded_lines(fb, dec))
+        header = [h.strip() for h in next(rdr)]
+        n = sum(1 for _ in rdr)
+    return n, header, dec
+
+
+def texas_snapshot():
+    t = CFG["sources"]["TX_FRANCHISE_9CIR_EFMM"]
+    meta = json.load(http_get(t["metadata_url"]))
+    counted = json.load(http_get(t["count_url"]))
+    api_count = int(counted[0]["count"])
+    return {"rows_updated_at": dt.datetime.fromtimestamp(meta.get("rowsUpdatedAt", 0), dt.timezone.utc).isoformat(),
+            "attribution": meta.get("attribution"), "api_row_count": api_count}
+
+
+def _texas_acceptable(path, api_count):
+    if not os.path.exists(path) or os.path.getsize(path) < MIN_TX_BYTES:
+        return False, 0, None
+    n, header, dec = count_csv_records(path)
+    missing = [h for h in TX_COLS if h not in header]
+    ok = n == api_count and n >= MIN_TX_ROWS and not missing
+    return ok, n, {"header": header, "missing_columns": missing, **dec.summary()}
+
+
+def download_texas_paged(dest, snapshot):
+    """Page the SODA CSV when both bulk exports disagree with count(*).
+
+    The cursor is the raw taxpayer number, trailing spaces included. Pages are rewritten with the
+    bulk export's display column names so the rest of the pipeline can read them."""
+    t = CFG["sources"]["TX_FRANCHISE_9CIR_EFMM"]
+    api_count = snapshot["api_row_count"]
+    page_size = 50000
+    soda_to_display = {c["fieldName"]: c["name"].strip() for c in
+                       json.load(http_get(t["metadata_url"])).get("columns", [])}
+    part = dest + ".part"
+    cursor = None
+    n = 0
+    h = hashlib.sha256()
+    log(f"TX_FRANCHISE_9CIR_EFMM: paging {t['page_url']} in batches of {page_size:,}")
+    with open(part, "w", newline="", encoding="utf-8") as out:
+        writer = None
+        while True:
+            params = {"$order": "taxpayer_number", "$limit": str(page_size)}
+            if cursor is not None:
+                params["$where"] = "taxpayer_number > '" + cursor.replace("'", "''") + "'"
+            url = t["page_url"] + "?" + urllib.parse.urlencode(params, safe="><=' ")
+            text = http_get(url, timeout=180).read().decode("utf-8")
+            rdr = csv.reader(io.StringIO(text))
+            page_header = next(rdr)
+            rows = list(rdr)
+            if writer is None:
+                display = [soda_to_display.get(name, name) for name in page_header]
+                missing = [col for col in TX_COLS if col not in display]
+                if missing:
+                    raise RuntimeError(f"paged CSV missing columns {missing}")
+                writer = csv.writer(out)
+                writer.writerow(display)
+                tpn_at = page_header.index("taxpayer_number")
+            if not rows:
+                break
+            writer.writerows(rows)
+            n += len(rows)
+            new_cursor = rows[-1][tpn_at]
+            log(f"TX_FRANCHISE_9CIR_EFMM: paged {n:,} rows")
+            if new_cursor == cursor:
+                raise RuntimeError("taxpayer_number cursor did not advance")
+            cursor = new_cursor
+            if len(rows) < page_size:
+                break
+    if n != api_count:
+        raise RuntimeError(f"paged {n:,} rows, count(*) is {api_count:,}")
+    os.replace(part, dest)
+    digest = sha256_file(dest)
+    return digest
+
+
+def download_texas(force=False):
+    """Download Active Franchise Taxpayers and accept the file only when its CSV record count equals count(*).
+
+    HEAD on both bulk URLs returns Content-Length 0; that is not a finished file. The v3 export is
+    tried first, then the legacy rows.csv URL, then SODA paging. The file is cached only when
+    count(*) and rowsUpdatedAt are both unchanged."""
+    t = CFG["sources"]["TX_FRANCHISE_9CIR_EFMM"]
+    dest = os.path.join(RAW, t["raw_file"])
+    meta_path = dest + ".meta.json"
+    rel = os.path.relpath(dest, ROOT)
+    snapshot = texas_snapshot()
+    api_count = snapshot["api_row_count"]
+    log(f"TX_FRANCHISE_9CIR_EFMM: count(*)={api_count:,} rowsUpdatedAt={snapshot['rows_updated_at']}")
+    if os.path.exists(dest) and os.path.exists(meta_path) and not force:
+        meta = json.load(open(meta_path))
+        same_snapshot = meta.get("api_row_count") == api_count and meta.get("dataset_rows_updated_at") == snapshot["rows_updated_at"]
+        if same_snapshot and os.path.getsize(dest) == meta.get("bytes") and meta.get("bytes", 0) >= MIN_TX_BYTES:
+            _log_download("TX_FRANCHISE_9CIR_EFMM", meta.get("url", t["url"]), raw_path=rel,
+                          final_url=meta.get("final_url", ""), http_status=meta.get("http_status"),
+                          etag=meta.get("etag"), last_modified=meta.get("last_modified"),
+                          bytes=meta["bytes"], sha256=meta["sha256"], action="cached",
+                          note=f"api_row_count and rowsUpdatedAt unchanged; originally retrieved {meta['retrieved_at_utc']}")
+            log("TX_FRANCHISE_9CIR_EFMM: using cached export (snapshot unchanged)")
+            meta["dataset_metadata"] = snapshot
+            return meta
+    errors = []
+    for url in (t["url"], t.get("legacy_url")):
+        if not url:
+            continue
+        try:
+            got = download("TX_FRANCHISE_9CIR_EFMM", url, dest, force=True, require_length=False, min_bytes=MIN_TX_BYTES)
+        except Exception as e:  # noqa: BLE001
+            errors.append(f"{url}: {e}")
+            log(f"TX_FRANCHISE_9CIR_EFMM: {url} failed ({e})")
+            continue
+        ok, n, detail = _texas_acceptable(dest, api_count)
+        got["csv_data_rows"] = n
+        got["api_row_count"] = api_count
+        got["dataset_rows_updated_at"] = snapshot["rows_updated_at"]
+        got["dataset_metadata"] = snapshot
+        got["csv_detail"] = {k: v for k, v in (detail or {}).items() if k != "header"}
+        if ok:
+            json.dump(got, open(dest + ".meta.json", "w"), indent=1)
+            log(f"TX_FRANCHISE_9CIR_EFMM: {n:,} CSV records equal count(*)")
+            return got
+        note = f"rejected {url}: CSV records {n:,} vs count(*) {api_count:,}; detail {detail}"
+        errors.append(note)
+        _log_download("TX_FRANCHISE_9CIR_EFMM", url, raw_path=rel, bytes=got.get("bytes"),
+                      sha256=got.get("sha256"), action="rejected", note=note)
+        log(note)
+    try:
+        digest = download_texas_paged(dest, snapshot)
+    except Exception as e:  # noqa: BLE001
+        errors.append(f"paging: {e}")
+        _log_download("TX_FRANCHISE_9CIR_EFMM", t["page_url"], raw_path=rel, action="failed",
+                      note="; ".join(errors))
+        log(f"TX_FRANCHISE_9CIR_EFMM: FAILED {errors[-1]}")
+        return None
+    ok, n, detail = _texas_acceptable(dest, api_count)
+    if not ok:
+        note = f"paged file failed validation: {n:,} vs {api_count:,} {detail}"
+        _log_download("TX_FRANCHISE_9CIR_EFMM", t["page_url"], raw_path=rel, action="rejected", note=note)
+        return None
+    meta = {"source_id": "TX_FRANCHISE_9CIR_EFMM", "url": t["page_url"], "final_url": t["page_url"],
+            "http_status": 200, "etag": "", "last_modified": "", "bytes": os.path.getsize(dest),
+            "sha256": digest, "retrieved_at_utc": NOW.isoformat(timespec="seconds"),
+            "api_row_count": api_count, "dataset_rows_updated_at": snapshot["rows_updated_at"],
+            "dataset_metadata": snapshot, "csv_data_rows": n, "note": "paged because bulk exports did not match count(*)"}
+    json.dump(meta, open(meta_path, "w"), indent=1)
+    _log_download("TX_FRANCHISE_9CIR_EFMM", t["page_url"], raw_path=rel, final_url=t["page_url"],
+                  http_status=200, bytes=meta["bytes"], sha256=digest, action="downloaded",
+                  note=meta["note"])
+    return meta
 
 
 def cmd_fetch(force=False):
@@ -279,27 +567,22 @@ def cmd_fetch(force=False):
     fetched = {}
     sba_url, how = discover_sba_url()
     s = CFG["sources"]["SBA_PPP_150K_PLUS"]
-    fetched["SBA_PPP_150K_PLUS"] = safe_download("SBA_PPP_150K_PLUS", sba_url, os.path.join(RAW, s["raw_file"]), force)
+    fetched["SBA_PPP_150K_PLUS"] = safe_download(
+        "SBA_PPP_150K_PLUS", sba_url, os.path.join(RAW, s["raw_file"]), force,
+        require_length=True, min_bytes=MIN_SBA_BYTES)
     if fetched["SBA_PPP_150K_PLUS"]:
         fetched["SBA_PPP_150K_PLUS"]["discovery"] = how
     if PROFILE.get("registry") == "TX_FRANCHISE_9CIR_EFMM":
-        t = CFG["sources"]["TX_FRANCHISE_9CIR_EFMM"]
-        try:
-            m = json.load(http_get(t["metadata_url"]))
-            tx_meta = {"rows_updated_at": dt.datetime.fromtimestamp(m.get("rowsUpdatedAt", 0), dt.timezone.utc).isoformat(),
-                       "attribution": m.get("attribution")}
-        except Exception as e:  # noqa: BLE001
-            tx_meta = {"error": str(e)}
-        fetched["TX_FRANCHISE_9CIR_EFMM"] = safe_download("TX_FRANCHISE_9CIR_EFMM", t["url"], os.path.join(RAW, t["raw_file"]), force)
-        if fetched["TX_FRANCHISE_9CIR_EFMM"]:
-            fetched["TX_FRANCHISE_9CIR_EFMM"]["dataset_metadata"] = tx_meta
+        fetched["TX_FRANCHISE_9CIR_EFMM"] = download_texas(force)
     years = discover_dol_years()
+    log(f"DOL plan years: {years}")
     for sid in ("DOL_FORM_5500", "DOL_FORM_5500_SF"):
         d = CFG["sources"][sid]
         for y in years:
             key = f"{sid}_{y}"
             fetched[key] = safe_download(key, d["url_template"].format(year=y),
-                                         os.path.join(RAW, d["raw_file_template"].format(year=y)), force)
+                                         os.path.join(RAW, d["raw_file_template"].format(year=y)), force,
+                                         require_length=True, min_bytes=1_000_000)
             if fetched[key]:
                 fetched[key]["plan_year"] = y
     files = (manifest.get("fetch") or {}).get("files") or {}
@@ -310,16 +593,18 @@ def cmd_fetch(force=False):
     return manifest
 
 
-def safe_download(source_id, url, dest, force):
+def safe_download(source_id, url, dest, force, require_length=False, min_bytes=0):
     try:
-        return download(source_id, url, dest, force)
+        return download(source_id, url, dest, force, require_length=require_length, min_bytes=min_bytes)
     except Exception as e:  # noqa: BLE001
-        append_csv(P["download_log"], LOG_FIELDS, [{
-            "run_id": RUN_ID, "source_id": source_id, "url": url,
-            "retrieved_at_utc": NOW.isoformat(timespec="seconds"), "action": "failed", "note": str(e)}])
-        log_unavailable(source_id, source_id, url, f"download failed: {e}")
         log(f"{source_id}: FAILED {e}")
         return None
+
+
+MIN_SBA_BYTES = 100_000_000
+MIN_SBA_ROWS = 500_000
+MIN_TX_BYTES = 100_000_000
+MIN_TX_ROWS = 3_000_000
 
 
 def load_manifest():
@@ -655,8 +940,8 @@ def assign_ids(groups, loans):
         r["loan_numbers"] = ";".join(sorted(old_loans | set(g["loans"])))
         r["last_seen_run"] = RUN_ID
         g["biz_id"] = bid
-    write_csv(P["registry"], REG_FIELDS, sorted(reg_by_id.values(), key=lambda r: r["biz_id"]))
-    return new_ids, merges
+    reg_rows = sorted(reg_by_id.values(), key=lambda r: r["biz_id"])
+    return new_ids, merges, reg_rows
 
 
 # --------------------------------------------------------------------------
@@ -682,8 +967,7 @@ def stage_texas(groups, manifest):
     path = os.path.join(RAW, CFG["sources"]["TX_FRANCHISE_9CIR_EFMM"]["raw_file"])
     stats = {}
     if not os.path.exists(path):
-        log_unavailable("TX_FRANCHISE_9CIR_EFMM", CFG["sources"]["TX_FRANCHISE_9CIR_EFMM"]["name"],
-                        CFG["sources"]["TX_FRANCHISE_9CIR_EFMM"]["url"], "raw file not available this run")
+        log("TX franchise file missing; registry will not be applied")
         return {}, {"available": False}
     names, streets = set(), set()
     for g in groups:
@@ -702,7 +986,11 @@ def stage_texas(groups, manifest):
         ix = {TX_COLS[h]: i for i, h in enumerate(header) if h in TX_COLS}
         for row in rdr:
             n += 1
-            rec = {k: row[i].strip() if i < len(row) else "" for k, i in ix.items()}
+            rec = {}
+            for k, i in ix.items():
+                val = row[i] if i < len(row) else ""
+                # Taxpayer numbers are matched by SODA with trailing spaces preserved.
+                rec[k] = val if k == "taxpayer_number" else val.strip()
             cn = core_name(rec["taxpayer_name"])
             st = norm_street(rec["taxpayer_address"])
             z = zip5(rec["taxpayer_zip"])
@@ -715,9 +1003,13 @@ def stage_texas(groups, manifest):
             if hit or (st, z) in streets:
                 rec["_core"], rec["_street"], rec["_zip5"] = cn, st, z
     meta = (manifest.get("fetch", {}).get("files") or {}).get("TX_FRANCHISE_9CIR_EFMM") or {}
+    ds_meta = meta.get("dataset_metadata") or {}
     stats = {"available": True, "data_rows": n, **dec.summary(), "sha256": meta.get("sha256") or sha256_file(path),
-             "bytes": os.path.getsize(path), "dataset_rows_updated_at": (meta.get("dataset_metadata") or {}).get("rows_updated_at", ""),
-             "retrieved_at_utc": meta.get("retrieved_at_utc", "")}
+             "bytes": os.path.getsize(path),
+             "dataset_rows_updated_at": meta.get("dataset_rows_updated_at") or ds_meta.get("rows_updated_at", ""),
+             "api_row_count": meta.get("api_row_count") or ds_meta.get("api_row_count"),
+             "retrieved_at_utc": meta.get("retrieved_at_utc", ""),
+             "source_url": meta.get("url", "")}
     log(f"TX: scanned {n:,} rows; {sum(map(len, by_name.values()))} name candidates")
     results = {}
     cand_rows = []
@@ -826,6 +1118,14 @@ def ein_from_reg_record_id(tpn):
     return d[1:10] if len(d) == 11 and d[0] == "1" else ""
 
 
+def reg_record_url(record_id):
+    """SODA matches taxpayer_number exactly, including trailing spaces, so the id is percent-encoded."""
+    if not record_id:
+        return ""
+    return CFG["sources"]["TX_FRANCHISE_9CIR_EFMM"]["record_url"].format(
+        id=urllib.parse.quote(str(record_id), safe=""))
+
+
 # --------------------------------------------------------------------------
 # stage 4: DOL Form 5500 / 5500-SF
 # --------------------------------------------------------------------------
@@ -931,8 +1231,7 @@ def scan_dol(groups, tx_results, manifest):
             meta = files.get(key)
             path = os.path.join(RAW, CFG["sources"][sid]["raw_file_template"].format(year=y))
             if not meta or not os.path.exists(path):
-                log_unavailable(key, f"{CFG['sources'][sid]['name']} {y}", CFG["sources"][sid]["url_template"].format(year=y),
-                                "file not downloaded")
+                log(f"{key}: file not downloaded; pension search incomplete")
                 continue
             dec = LineDecoder()
             c = Counter()
@@ -1104,7 +1403,6 @@ def build_tracker(groups, loans, tx_results, pension, sba_stats, new_ids, merges
         if c not in extra_cols:
             extra_cols.insert(0, c)
     sba_url = sba_stats["source_url"]
-    tx_rec_url = CFG["sources"]["TX_FRANCHISE_9CIR_EFMM"]["record_url"]
     rows, review_rows, ledger = [], [], []
     seen_loans = set()
     for g in groups:
@@ -1169,7 +1467,7 @@ def build_tracker(groups, loans, tx_results, pension, sba_stats, new_ids, merges
                 "record_age_30plus": ("yes" if years_between(cd, TODAY) >= CFG["age_threshold_years"] else "no") if cd else "unknown",
             })
             ledger.append({"biz_id": bid, "source_id": "TX_FRANCHISE_9CIR_EFMM", "source_record_id": m["taxpayer_number"],
-                           "source_name": CFG["sources"]["TX_FRANCHISE_9CIR_EFMM"]["name"], "url": tx_rec_url.format(id=m["taxpayer_number"]),
+                           "source_name": CFG["sources"]["TX_FRANCHISE_9CIR_EFMM"]["name"], "url": reg_record_url(m["taxpayer_number"]),
                            "retrieved_date": TX_STATS.get("retrieved_at_utc", "")[:10], "source_sha256": TX_STATS.get("sha256", ""),
                            "reporting_period": f"active taxpayers snapshot, dataset rows updated {TX_STATS.get('dataset_rows_updated_at', '')[:10]}",
                            "match_method": f"name + address join ({m['via']})", "match_evidence": m["evidence"],
@@ -1184,7 +1482,7 @@ def build_tracker(groups, loans, tx_results, pension, sba_stats, new_ids, merges
                 review_rows.append({"biz_id": bid, "stage": "registration", "reason": tr["note"], "candidate_id": c["taxpayer_number"],
                                     "candidate_name": c["taxpayer_name"], "candidate_date": c["sos_charter_date"],
                                     "confidence": c["confidence"], "evidence": c["evidence"],
-                                    "url": tx_rec_url.format(id=c["taxpayer_number"])})
+                                    "url": reg_record_url(c["taxpayer_number"])})
         # pension
         pb = pension.get(bid)
         plans = sorted((pb or {}).get("plans", {}).values(), key=lambda r: r["plan_id"])
@@ -1234,7 +1532,7 @@ def build_tracker(groups, loans, tx_results, pension, sba_stats, new_ids, merges
         row["eligibility_status"], row["eligibility_reason"] = elig, why
         links = [f"SBA PPP CSV (LoanNumber {';'.join(r['LoanNumber'] for r in recs)}) {sba_url}"]
         if m:
-            links.append(f"{reg} record {tx_rec_url.format(id=m['taxpayer_number'])}")
+            links.append(f"{reg} record {reg_record_url(m['taxpayer_number'])}")
         for p in plans:
             links.append(f"DOL {p['form']} {p['dataset_year']} ACK {p['ack_id']} {p['source_url']}")
         row["evidence_links"] = " | ".join(links)
@@ -1243,7 +1541,7 @@ def build_tracker(groups, loans, tx_results, pension, sba_stats, new_ids, merges
             if prev is not None:
                 row[c] = prev.get(c, "")
             elif c == "outreach_status":
-                row[c] = "ready" if bid in new_ids and elig == "ready" else ("not_ready" if bid in new_ids else "")
+                row[c] = "ready" if elig == "ready" else "not_ready"
             else:
                 row[c] = ""
         rows.append(row)
@@ -1327,16 +1625,37 @@ def cmd_build():
         log_unavailable(u["source_id"], u["name"], u["checked_url"], u["reason"])
     loans, sba_stats = stage_sba(manifest)
     sba_stats["retrieved_at_utc"] = ((manifest.get("fetch", {}).get("files") or {}).get("SBA_PPP_150K_PLUS") or {}).get("retrieved_at_utc", "")
+    if sba_stats["bytes"] < MIN_SBA_BYTES or sba_stats["source_data_rows"] < MIN_SBA_ROWS:
+        raise SystemExit(f"SBA file is {sba_stats['bytes']:,} bytes / {sba_stats['source_data_rows']:,} rows; "
+                         "tracker and ID registry not written")
     groups, review_notes = group_loans(loans)
-    new_ids, merges = assign_ids(groups, loans)
+    new_ids, merges, reg_rows = assign_ids(groups, loans)
     if PROFILE.get("registry") == "TX_FRANCHISE_9CIR_EFMM":
+        tx_path = os.path.join(RAW, CFG["sources"]["TX_FRANCHISE_9CIR_EFMM"]["raw_file"])
+        if not os.path.exists(tx_path) or os.path.getsize(tx_path) < MIN_TX_BYTES:
+            raise SystemExit("Texas franchise file missing or under 100 MB; tracker and ID registry not written")
         tx_results, tx_stats = stage_texas(groups, manifest)
+        api_count = tx_stats.get("api_row_count")
+        if (not tx_stats.get("available") or not api_count or tx_stats.get("data_rows") != api_count
+                or tx_stats.get("data_rows", 0) < MIN_TX_ROWS):
+            raise SystemExit(f"Texas scan {tx_stats.get('data_rows')} != count(*) {api_count}; "
+                             "tracker and ID registry not written")
     else:
         note = PROFILE["registry_unavailable_note"]
         tx_results = {g["biz_id"]: {"status": "not_checked", "match": None, "candidates": [], "note": note} for g in groups}
         tx_stats = {"available": False, "note": note}
+    years = (manifest.get("fetch") or {}).get("dol_plan_years") or []
+    expected_dol = []
+    for sid in ("DOL_FORM_5500", "DOL_FORM_5500_SF"):
+        for y in years:
+            expected_dol.append((f"{sid}_{y}", os.path.join(RAW, CFG["sources"][sid]["raw_file_template"].format(year=y))))
+    if len(years) < 2 or any(not os.path.exists(path) or os.path.getsize(path) < 1_000_000 for _, path in expected_dol):
+        raise SystemExit(f"DOL Form 5500 / 5500-SF files for {years} are incomplete; tracker and ID registry not written")
     TX_STATS.update(tx_stats)
     hits, pstats = scan_dol(groups, tx_results, manifest)
+    if set(pstats.get("files") or {}) != {key for key, _ in expected_dol}:
+        raise SystemExit("DOL scan did not cover every latest 5500 and 5500-SF file; tracker and ID registry not written")
+    write_csv(P["registry"], REG_FIELDS, reg_rows)
     if tx_stats.get("available"):
         tx_stats["upgraded_via_dol_ein_address"] = corroborate_texas_via_dol(groups, tx_results, hits)
     pension, pstats = match_pension(groups, tx_results, hits, pstats)
@@ -1411,7 +1730,6 @@ def render_results(rows, cov):
     _, unav = read_csv(P["unavailable"])
     sba, tx, pen = cov["sba"], cov["registry"], cov["pension"]
     sba_url = sba["source_url"]
-    tx_url = CFG["sources"]["TX_FRANCHISE_9CIR_EFMM"]["record_url"]
     st_name, reg = PROFILE["state_name"], PROFILE.get("registry_label", "state registry")
     cards = []
     for r in show:
@@ -1429,7 +1747,7 @@ def render_results(rows, cov):
  <table>
   <tr><th>Status</th><td><b>{esc(r['eligibility_status'])}</b>: {esc(r['eligibility_reason'])}</td></tr>
   <tr><th>PPP loans</th><td>{esc(r['draws'])}<br>{esc(r['loan_amounts_current'])}<br>{link(sba_url, 'SBA $150K+ CSV')} (search LoanNumber)</td></tr>
-  <tr><th>{esc(reg)}</th><td>{(link(tx_url.format(id=r['reg_record_id']), r['reg_record_name'] + ' #' + r['reg_record_id']) + '<br>' + esc(r['reg_match_confidence']) + ' match: ') if r['reg_record_id'] else ''}{esc(r['reg_match_evidence'])}</td></tr>
+  <tr><th>{esc(reg)}</th><td>{(link(reg_record_url(r['reg_record_id']), r['reg_record_name'] + ' #' + r['reg_record_id'].strip()) + '<br>' + esc(r['reg_match_confidence']) + ' match: ') if r['reg_record_id'] else ''}{esc(r['reg_match_evidence'])}</td></tr>
   <tr><th>Record date</th><td><b>{esc(r['record_date'])}</b>{(' (' + esc(r['record_age_years']) + ' years) &middot; ' + esc(r['record_date_meaning'])) if r['record_date'] != 'unknown' else ''}</td></tr>
   <tr><th>Historical JobsReported</th><td>{esc(r['jobs_reported_by_loan'])}</td></tr>
   <tr><th>Payroll proxy (historical)</th><td>{esc(f"${int(r['historical_payroll_proxy_annual']):,} per year" if str(r['historical_payroll_proxy_annual']).isdigit() else r['historical_payroll_proxy_annual'])} &middot; {esc(r['payroll_proxy_basis'])}</td></tr>
@@ -1581,6 +1899,13 @@ def cmd_verify():
     check("registry IDs never reused", len([r["biz_id"] for r in reg]) == len({r["biz_id"] for r in reg}))
     check("every tracker ID in registry", tr_ids <= set(reg_active))
     check("outreach_status column present", "outreach_status" in tf)
+    if STATE == "TX" and cov.get("registry", {}).get("available"):
+        api_count = cov["registry"].get("api_row_count")
+        check("Texas scan equals count(*)", bool(api_count) and cov["registry"].get("data_rows") == api_count,
+              f"{cov['registry'].get('data_rows')} vs {api_count}")
+    check("SBA file is the full $150K-plus extract",
+          cov["sba"].get("source_data_rows", 0) >= MIN_SBA_ROWS and cov["sba"].get("bytes", 0) >= MIN_SBA_BYTES,
+          f"{cov['sba'].get('source_data_rows')} rows, {cov['sba'].get('bytes')} bytes")
     out = {"run_id": RUN_ID, "passed": all(c["ok"] for c in checks), "checks": checks}
     json.dump(out, open(P["verification"], "w"), indent=1)
     if not out["passed"]:

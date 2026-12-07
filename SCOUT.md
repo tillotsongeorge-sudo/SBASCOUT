@@ -62,8 +62,8 @@ describe it.
 | Capability | Test |
 |---|---|
 | Run code | `python3 -c "print('ok')"` |
-| Download full files | `curl -sSI https://data.sba.gov/sites/default/files/distribution/SBA-OCA-2022-07-001/public_150k_plus_240930.csv` returns 200 with a ~452 MB length |
-| Call APIs | `curl -s "https://data.texas.gov/resource/9cir-efmm.json?\$limit=1"` returns JSON (needed for Texas only) |
+| Download full files | `curl -sSI https://data.sba.gov/sites/default/files/distribution/SBA-OCA-2022-07-001/public_150k_plus_240930.csv` returns 200 with a ~452 MB length. A Texas bulk HEAD of Content-Length 0 is not a completed download. |
+| Call APIs | `curl -s "https://data.texas.gov/resource/9cir-efmm.json?\$limit=1"` returns JSON, and `count(*)` on the same resource returns the row count (Texas only) |
 | Save outputs | `touch data/.w && rm data/.w` |
 
 ## 1. Sources
@@ -83,6 +83,30 @@ input reproducible. The matching SBA rows are also saved verbatim as UTF-8 in
 
 **Encoding:** each line is decoded as strict UTF-8 first, then cp1252, then latin-1. The counts
 from each step go into `data/source_manifest.json`. The SBA file decodes as **cp1252**.
+
+**Downloads.** Each file is retried up to 7 times. SBA and DOL resume when the server honors
+`Range`. SBA and DOL are accepted only when `Content-Length` is positive and the saved file matches
+it. A transient failure is a row in `data/download_log.csv` and is not added to
+`unavailable_sources.csv`.
+
+**Texas file.** Both bulk HEAD requests (`rows.csv`, sunset 2026-12-22, and the v3 export) return
+`Content-Length: 0`. That is not a finished file. The scout GETs the v3 export
+`https://data.texas.gov/api/v3/views/9cir-efmm/export.csv`, counts **CSV records** (quoted fields
+contain newlines, so a physical-line count is wrong), and keeps the file only when that count
+equals `count(*)` on `9cir-efmm`, the file is at least 100 MB, and the scan is at least 3 million
+rows. If it does not match, the legacy `rows.csv` URL is tried, then
+`https://data.texas.gov/resource/9cir-efmm.csv` is paged with `$order=taxpayer_number` and
+`$limit=50000`. The page cursor is the raw taxpayer number, trailing spaces included. The export is
+cached only when both `count(*)` and `rowsUpdatedAt` are unchanged. The tracker and the ID registry
+are not written when the SBA file is under 100 MB or 500,000 rows, or when the Texas scan does not
+equal `count(*)`.
+
+Taxpayer numbers are stored as published. Some include trailing spaces, and the SODA record URL
+matches only with those spaces, so evidence links percent-encode the id.
+
+**DOL years.** The HTML catalog often returns HTTP 403. The scout then probes the zip URLs and
+keeps the two newest years for which both Form 5500 and 5500-SF return HTTP 200 with a positive
+`Content-Length`. A 404 year is not an unavailable source.
 
 ## 2. Pipeline stages
 
@@ -237,5 +261,7 @@ All paths below are relative to `states/<state>/`, except `data/download_log.csv
    `states/<state>/data/verification.json` shows `"passed": true`.
 2. Check `states/<state>/data/run_history.csv`. When the source hash is unchanged, `new_ids` should
    be `0`.
-3. Check `git diff states/<state>/scout-tracker.csv`. Only `last_seen_run` should change for
-   unchanged sources.
+3. Check `git diff states/<state>/scout-tracker.csv`. For an unchanged source snapshot, only
+   `last_seen_run` (and the ledger's `last_confirmed_run`) should change. A new Texas
+   `rowsUpdatedAt` can change registration fields. `outreach_status` and any column this pipeline
+   does not own stay as they were.
