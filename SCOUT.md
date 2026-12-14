@@ -63,7 +63,7 @@ describe it.
 |---|---|
 | Run code | `python3 -c "print('ok')"` |
 | Download full files | `curl -sSI https://data.sba.gov/sites/default/files/distribution/SBA-OCA-2022-07-001/public_150k_plus_240930.csv` returns 200 with a ~452 MB length |
-| Call APIs | `curl -s "https://data.texas.gov/resource/9cir-efmm.json?\$limit=1"` returns JSON (needed for Texas only) |
+| Call APIs | `curl -s "https://data.texas.gov/resource/9cir-efmm.json?\$select=count(*)"` returns a count (needed for Texas only) |
 | Save outputs | `touch data/.w && rm data/.w` |
 
 ## 1. Sources
@@ -71,7 +71,7 @@ describe it.
 | source_id | What | URL |
 |---|---|---|
 | `SBA_PPP_150K_PLUS` | SBA PPP FOIA, all loans of $150K and above (one CSV). The newest `public_150k_plus_YYMMDD.csv` is discovered from the dataset page. | https://data.sba.gov/dataset/ppp-foia |
-| `TX_FRANCHISE_9CIR_EFMM` | Texas only: Comptroller **Active Franchise Taxpayers** (full CSV export, about 3.5M rows). Downloaded only for `--state TX`. | https://data.texas.gov/dataset/Active-Franchise-Taxpayers/9cir-efmm |
+| `TX_FRANCHISE_9CIR_EFMM` | Texas only: Comptroller **Active Franchise Taxpayers** (full CSV export, about 3.5M rows). Downloaded only for `--state TX`. | https://data.texas.gov/api/v3/views/9cir-efmm/export.csv |
 | `DOL_FORM_5500_<year>` / `DOL_FORM_5500_SF_<year>` | EBSA Form 5500 and 5500-SF "Latest" datasets, **national** (all sponsor states). Uses the two newest plan years listed on the DOL page. | https://www.dol.gov/agencies/ebsa/about-ebsa/our-activities/public-disclosure/foia/form-5500-datasets |
 
 Raw files are streamed to `data/raw/` while being SHA-256 hashed. They are kept on disk but are
@@ -82,7 +82,31 @@ input reproducible. The matching SBA rows are also saved verbatim as UTF-8 in
 `states/<state>/data/extracts/sba_ppp_<state>_238220_150k_raw_rows.csv`.
 
 **Encoding:** each line is decoded as strict UTF-8 first, then cp1252, then latin-1. The counts
-from each step go into `data/source_manifest.json`. The SBA file decodes as **cp1252**.
+from each step go into `data/source_manifest.json` (`files_parsed`) and the per-state coverage
+report. The SBA file decodes as **cp1252**.
+
+**Downloads.** Each file is streamed to `data/raw/` with up to 7 attempts. When the server sends
+a positive `Content-Length` and honors `Range`, a failed attempt resumes. SBA and DOL files are
+kept only when the saved byte count equals that length. A failed attempt is appended to
+`data/download_log.csv` and is **not** added to `unavailable_sources.csv`.
+
+The Texas bulk HEAD response (both the v3 export and the legacy `rows.csv`) returns
+`Content-Length: 0`. That is not a finished file. `rows.csv` is deprecated and sunsets on
+2026-12-22. The scout downloads the v3 export, which is chunked, then counts CSV **records**
+(not physical lines: quoted fields contain newlines). The file is kept only when that count
+equals `https://data.texas.gov/resource/9cir-efmm.json?$select=count(*)`. If it does not, the
+legacy URL is tried, then the SODA API is paged (`$order=taxpayer_number`, 50,000 rows) using
+the raw taxpayer number, trailing spaces included, as the cursor. A cached Texas file is reused
+only when both `count(*)` and `rowsUpdatedAt` are unchanged and the stored record count matches.
+Evidence links percent-encode the taxpayer number.
+
+The DOL HTML catalog often returns HTTP 403. Plan years are discovered by probing the zip URLs
+(a redirect `Location` that contains a space is percent-encoded). The two newest years that
+return both a 5500 and a 5500-SF zip with a positive length are used.
+
+The tracker and the ID registry are not written when the SBA file is under 100 MB or 500,000
+data rows, the Texas file is under 100 MB or 3 million records, or the Texas record count
+does not equal `count(*)`.
 
 ## 2. Pipeline stages
 

@@ -1,5 +1,5 @@
 {
- "run_id": "20261007T203102Z",
+ "run_id": "20261214T131951Z",
  "passed": true,
  "checks": [
   {
@@ -55,7 +55,7 @@
   {
    "check": "ledger has no duplicate evidence rows",
    "ok": true,
-   "detail": "2080 rows"
+   "detail": "2138 rows"
   },
   {
    "check": "every current loan has a ledger row",
@@ -80,7 +80,7 @@
   {
    "check": "entity-type conflicts never ready/closed",
    "ok": true,
-   "detail": "19 conflicts"
+   "detail": "17 conflicts"
   },
   {
    "check": "closed => verified TX record under threshold",
@@ -124,6 +124,21 @@
   },
   {
    "check": "outreach_status column present",
+   "ok": true,
+   "detail": ""
+  },
+  {
+   "check": "SBA source has at least 500,000 rows",
+   "ok": true,
+   "detail": "968524"
+  },
+  {
+   "check": "Texas scan equals count(*)",
+   "ok": true,
+   "detail": "3570426 vs 3570426"
+  },
+  {
+   "check": "Texas scan has at least 3 million records",
    "ok": true,
    "detail": ""
   }
